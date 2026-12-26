@@ -9,6 +9,8 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
+#include <magnification.h>
+#include <mmsystem.h>
 #include <algorithm>
 #include <cwchar>
 #include <string>
@@ -36,6 +38,77 @@ static cap::Direct3D11CaptureFramePool pool{nullptr};
 static cap::GraphicsCaptureSession session{nullptr};
 static winrt::Windows::Graphics::SizeInt32 poolSize{};
 static UINT outW, outH, srcW, srcH;
+static HWND gCursor, gHud;
+static HCURSOR gDrawn;
+static RECT gMon;
+static D3D11_VIEWPORT gVp;
+static bool gShowHud = true, gCursorHidden = false, gActive = false;
+static int gCaptured = 0;
+static double gLatency = 0;   // ms entre a composição do quadro e o envio à tela
+
+// Devolve o cursor do Windows ao normal.
+static void ReleaseCursor() {
+    if (gCursorHidden) { MagShowSystemCursor(TRUE); gCursorHidden = false; ClipCursor(nullptr); }
+    if (gCursor) ShowWindow(gCursor, SW_HIDE);
+}
+
+// Esconde o cursor real e desenha um na posição correspondente da imagem ampliada.
+// Os cliques continuam indo para a posição real no jogo.
+static void UpdateCursor() {
+    CURSORINFO ci{sizeof(ci)};
+    RECT r{}; POINT o{};
+    GetClientRect(gTarget, &r); ClientToScreen(gTarget, &o); OffsetRect(&r, o.x, o.y);
+    // jogo 3D com cursor escondido: não interfere no mouse relativo
+    if (!srcW || !GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) { ReleaseCursor(); return; }
+    ClipCursor(&r);
+    if (!gCursorHidden) gCursorHidden = MagShowSystemCursor(FALSE) != FALSE;
+    GetCursorPos(&ci.ptScreenPos);
+    float k = gVp.Width / srcW;
+    ICONINFO ii{}; 
+    if (!GetIconInfo(ci.hCursor, &ii)) return;
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    int size = (int)(GetSystemMetrics(SM_CXCURSOR) * k);
+    int x = gMon.left + (int)(gVp.TopLeftX + (ci.ptScreenPos.x - o.x - (int)ii.xHotspot) * k);
+    int y = gMon.top + (int)(gVp.TopLeftY + (ci.ptScreenPos.y - o.y - (int)ii.yHotspot) * k);
+    bool redraw = ci.hCursor != gDrawn || !IsWindowVisible(gCursor);
+    SetWindowPos(gCursor, HWND_TOPMOST, x, y, size, size, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (redraw) {
+        HDC dc = GetDC(gCursor);
+        RECT all{0, 0, size, size};
+        HBRUSH key = CreateSolidBrush(RGB(1, 0, 1));
+        FillRect(dc, &all, key); DeleteObject(key);
+        DrawIconEx(dc, 0, 0, ci.hCursor, size, size, 0, nullptr, DI_NORMAL);
+        ReleaseDC(gCursor, dc);
+        gDrawn = ci.hCursor;
+    }
+}
+
+// Só cobre a tela enquanto o jogo está em primeiro plano (Alt+Tab libera tudo).
+static void Sync() {
+    bool fg = GetForegroundWindow() == gTarget;
+    if (fg != gActive) {
+        gActive = fg;
+        ShowWindow(gOverlay, fg ? SW_SHOWNOACTIVATE : SW_HIDE);
+        ShowWindow(gHud, fg && gShowHud ? SW_SHOWNOACTIVATE : SW_HIDE);
+        if (fg) SetWindowPos(gHud, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if (fg) UpdateCursor(); else ReleaseCursor();
+}
+
+static void DrawHud(int captureFps, int outFps) {
+    wchar_t text[200];
+    bool quality = SendMessageW(gMode, CB_GETCURSEL, 0, 0) == 0;
+    swprintf_s(text, L"FAS1 %s | captura %d FPS | saída %d FPS | latência %.1f ms",
+        quality ? L"Quality" : L"Performance", captureFps, outFps, gLatency);
+    HDC dc = GetDC(gHud);
+    RECT r; GetClientRect(gHud, &r);
+    FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(90, 255, 140));
+    DrawTextW(dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    ReleaseDC(gHud, dc);
+}
 
 static com_ptr<ID3DBlob> Compile(const char* entry, const char* target) {
     com_ptr<ID3DBlob> code, err;
@@ -48,6 +121,11 @@ static com_ptr<ID3DBlob> Compile(const char* entry, const char* target) {
 
 static void Stop() {
     gRunning = false;
+    gActive = false;
+    ReleaseCursor();
+    if (gCursor) DestroyWindow(gCursor);
+    if (gHud) DestroyWindow(gHud);
+    gCursor = gHud = nullptr; gDrawn = nullptr; gLatency = 0;
     if (session) session.Close();
     if (pool) pool.Close();
     session = nullptr; pool = nullptr; item = nullptr; rtDev = nullptr;
@@ -78,11 +156,20 @@ static void Start() {
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     winrt::check_bool(gOverlay != nullptr);
     SetLayeredWindowAttributes(gOverlay, 0, 255, LWA_ALPHA);
+    gMon = mi.rcMonitor;
+    const DWORD ex = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    gCursor = CreateWindowExW(ex, L"FAS1Layer", L"", WS_POPUP, 0, 0, 32, 32, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    gHud = CreateWindowExW(ex, L"FAS1Layer", L"", WS_POPUP, gMon.left + 12, gMon.top + 12,
+        MulDiv(460, GetDpiForSystem(), 96), MulDiv(26, GetDpiForSystem(), 96), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    winrt::check_bool(gCursor && gHud);
+    SetLayeredWindowAttributes(gCursor, RGB(1, 0, 1), 255, LWA_COLORKEY);
+    SetLayeredWindowAttributes(gHud, 0, 210, LWA_ALPHA);
 
     winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
         dev.put(), nullptr, ctx.put()));
     auto dxgiDev = dev.as<IDXGIDevice>();
+    dev.as<IDXGIDevice1>()->SetMaximumFrameLatency(1);   // sem fila de quadros
     com_ptr<IDXGIAdapter> ad; winrt::check_hresult(dxgiDev->GetAdapter(ad.put()));
     com_ptr<IDXGIFactory2> fac;
     winrt::check_hresult(ad->GetParent(__uuidof(IDXGIFactory2), fac.put_void()));
@@ -115,8 +202,8 @@ static void Start() {
     pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(
         rtDev, dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, poolSize);
     session = pool.CreateCaptureSession(item);
+    try { session.IsCursorCaptureEnabled(false); } catch (winrt::hresult_error const&) {}  // Windows 10 2004+
     session.StartCapture();
-    ShowWindow(gOverlay, SW_SHOWNOACTIVATE);
     SetForegroundWindow(gTarget);
     gRunning = true;
 }
@@ -125,8 +212,8 @@ static void Start() {
 static bool Render() {
     if (!IsWindow(gTarget)) { Stop(); return false; }
     cap::Direct3D11CaptureFrame frame{nullptr};
-    while (auto next = pool.TryGetNextFrame()) frame = next;   // só o mais recente: menos latência
-    if (!frame) return false;
+    while (auto next = pool.TryGetNextFrame()) { frame = next; ++gCaptured; }   // só o mais recente: menos latência
+    if (!frame || !gActive) return false;
     auto size = frame.ContentSize();
     if (size.Width != poolSize.Width || size.Height != poolSize.Height) {
         poolSize = size; frame = nullptr;
@@ -169,6 +256,7 @@ static bool Render() {
     ctx->ClearRenderTargetView(target, black);
     float k = std::min((float)outW / w, (float)outH / h);      // mantém proporção
     D3D11_VIEWPORT vp{(outW - w * k) / 2, (outH - h * k) / 2, w * k, h * k, 0, 1};
+    gVp = vp;
     ctx->RSSetViewports(1, &vp);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(vs.get(), nullptr, 0);
@@ -178,7 +266,10 @@ static bool Render() {
     ctx->PSSetSamplers(0, 1, &sam);
     ctx->PSSetConstantBuffers(0, 1, &buf);
     ctx->Draw(3, 0);
-    winrt::check_hresult(swap->Present(1, 0));
+    winrt::check_hresult(swap->Present(0, 0));
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&freq);
+    gLatency = (now.QuadPart * 1e7 / freq.QuadPart - (double)frame.SystemRelativeTime().count()) / 1e4;
     return true;
 }
 
@@ -210,7 +301,11 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(w) == 3) Refresh();
         return 0;
     }
-    if (m == WM_HOTKEY) { Stop(); return 0; }
+    if (m == WM_HOTKEY) {
+        if (w == 2) { gShowHud = !gShowHud; if (gHud) ShowWindow(gHud, gShowHud && gActive ? SW_SHOWNOACTIVATE : SW_HIDE); }
+        else Stop();
+        return 0;
+    }
     if (m == WM_DESTROY) {
         WritePrivateProfileStringW(L"fas1", L"mode", std::to_wstring(SendMessageW(gMode, CB_GETCURSEL, 0, 0)).c_str(), Ini().c_str());
         WritePrivateProfileStringW(L"fas1", L"sharp", std::to_wstring(SendMessageW(gSharp, CB_GETCURSEL, 0, 0)).c_str(), Ini().c_str());
@@ -239,7 +334,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&wc);
     wc.lpszClassName = L"FAS1Overlay";
+    wc.hbrBackground = nullptr;
     RegisterClassW(&wc);
+    wc.lpszClassName = L"FAS1Layer";
+    RegisterClassW(&wc);
+    MagInitialize();
+    timeBeginPeriod(1);
     UINT dpi = GetDpiForSystem();
     auto S = [dpi](int v) { return MulDiv(v, dpi, 96); };
     gMain = CreateWindowExW(0, L"FAS1", L"FAS1", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -258,6 +358,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     Ctl(L"BUTTON", L"Atualizar lista", 0, S(284), S(280), S(128), S(36), 3);
     Refresh();
     RegisterHotKey(gMain, 1, MOD_CONTROL | MOD_ALT, 'S');
+    RegisterHotKey(gMain, 2, MOD_CONTROL | MOD_ALT, 'F');
     ShowWindow(gMain, SW_SHOW);
 
     MSG msg{};
@@ -268,16 +369,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
         }
         if (!gRunning) { WaitMessage(); continue; }
         try {
+            Sync();
             if (Render()) ++frames;
             else MsgWaitForMultipleObjects(0, nullptr, FALSE, 1, QS_ALLINPUT);
         } catch (winrt::hresult_error const& e) {
             Stop(); MessageBoxW(gMain, e.message().c_str(), L"FAS1", MB_ICONERROR);
         }
         ULONGLONG now = GetTickCount64();
-        if (gRunning && now - last >= 1000) {
-            SetWindowTextW(gMain, (L"FAS1 - " + std::to_wstring(frames * 1000 / (now - last)) + L" FPS").c_str());
-            frames = 0; last = now;
+        if (gRunning && now - last >= 500) {
+            int out = (int)(frames * 1000 / (now - last));
+            int in = (int)(gCaptured * 1000 / (now - last));
+            if (gActive && gShowHud) DrawHud(in, out);
+            frames = gCaptured = 0; last = now;
         }
     }
+    timeEndPeriod(1);
+    MagUninitialize();
     return 0;
 }

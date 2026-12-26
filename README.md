@@ -1,4 +1,4 @@
-# FAS1 0.1 — Full AI Scaling 1
+# FAS1 0.2 — Full AI Scaling 1
 
 Upscaling externo em tempo real para Windows 10 (1903 ou mais novo), x64, GPU com DirectX 11.
 
@@ -19,7 +19,7 @@ Sem isso, use a aba **Actions** do GitHub. Sem DLLs extras: distribua o `FAS1.ex
 
 ## Limitações
 - Tela cheia exclusiva não é suportada.
-- O clique do mouse não é remapeado para a imagem ampliada: menus com cursor ficam desalinhados.
+- O cursor é redesenhado sobre a imagem ampliada e fica preso à janela do jogo; Alt+Tab libera.
 - O Windows 10 pode mostrar uma borda amarela de captura.
 - Jogos com anti-cheat ou proteção podem bloquear ou não permitir o uso. Não há injeção.
-- O FPS no título é o de quadros processados. Latência e VRAM ainda não são medidas.
+- Ctrl+Alt+F mostra ou oculta o contador. Ele mede captura e saída, não o FPS interno do jogo.
