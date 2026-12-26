@@ -1,4 +1,4 @@
-# FAS1 0.3 — Full AI Scaling 1
+# FAS1 0.4 — Full AI Scaling 1
 
 Upscaling externo em tempo real para Windows 10 (1903 ou mais novo), x64, GPU com DirectX 11.
 

@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <unknwn.h>
 #include <d3d11.h>
+#include <dxgi1_4.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
 #include <dwmapi.h>
@@ -48,6 +49,8 @@ static bool gShowHud = true, gCursorHidden = false, gActive = false;
 static int gCaptured = 0;
 static HWND gVsync;
 static Ai ai;
+static com_ptr<IDXGIAdapter3> gAdapter;
+static bool gAiSkipped = false;
 static HFONT gFont, gTitle;
 static HBRUSH gBg, gPanel;
 static double gLatency = 0;   // ms entre a composição do quadro e o envio à tela
@@ -103,11 +106,14 @@ static void Sync() {
 }
 
 static void DrawHud(int captureFps, int outFps) {
-    wchar_t text[200];
+    wchar_t text[300];
+    DXGI_QUERY_VIDEO_MEMORY_INFO mem{};
+    if (gAdapter) gAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem);
     int mode = (int)SendMessageW(gMode, CB_GETCURSEL, 0, 0);
     const wchar_t* names[] = {L"Quality", L"Performance", L"IA"};
-    swprintf_s(text, L"FAS1 %s | captura %d | saída %d FPS | latência %.1f ms | IA %.1f ms",
-        names[mode < 0 ? 0 : mode], captureFps, outFps, gLatency, mode == 2 ? ai.ms : 0.0);
+    swprintf_s(text, L"FAS1 %s | %ux%u > %ux%u | captura %d | saída %d FPS | proc %.1f ms | IA %.1f ms | VRAM FAS1 %llu MB",
+        gAiSkipped ? L"IA desligada (sem ampliação)" : names[mode < 0 ? 0 : mode], srcW, srcH, outW, outH,
+        captureFps, outFps, gLatency, mode == 2 && !gAiSkipped ? ai.ms : 0.0, mem.CurrentUsage >> 20);
     HDC dc = GetDC(gHud);
     RECT r; GetClientRect(gHud, &r);
     FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
@@ -138,7 +144,7 @@ static void Stop() {
     session = nullptr; pool = nullptr; item = nullptr; rtDev = nullptr;
     if (ctx) ctx->ClearState();
     srv = nullptr; src = nullptr; rtv = nullptr; swap = nullptr;
-    cb = nullptr; ai = Ai{}; smp = nullptr; ps = nullptr; vs = nullptr; ctx = nullptr; dev = nullptr;
+    cb = nullptr; ai = Ai{}; gAdapter = nullptr; smp = nullptr; ps = nullptr; vs = nullptr; ctx = nullptr; dev = nullptr;
     srcW = srcH = 0;
     if (gOverlay) DestroyWindow(gOverlay);
     gOverlay = nullptr;
@@ -167,7 +173,7 @@ static void Start() {
     const DWORD ex = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     gCursor = CreateWindowExW(ex, L"FAS1Layer", L"", WS_POPUP, 0, 0, 32, 32, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     gHud = CreateWindowExW(ex, L"FAS1Layer", L"", WS_POPUP, gMon.left + 12, gMon.top + 12,
-        MulDiv(520, GetDpiForSystem(), 96), MulDiv(26, GetDpiForSystem(), 96), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        MulDiv(780, GetDpiForSystem(), 96), MulDiv(26, GetDpiForSystem(), 96), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     winrt::check_bool(gCursor && gHud);
     SetLayeredWindowAttributes(gCursor, RGB(1, 0, 1), 255, LWA_COLORKEY);
     SetLayeredWindowAttributes(gHud, 0, 210, LWA_ALPHA);
@@ -178,6 +184,12 @@ static void Start() {
     auto dxgiDev = dev.as<IDXGIDevice>();
     dev.as<IDXGIDevice1>()->SetMaximumFrameLatency(1);   // sem fila de quadros
     com_ptr<IDXGIAdapter> ad; winrt::check_hresult(dxgiDev->GetAdapter(ad.put()));
+    gAdapter = ad.try_as<IDXGIAdapter3>();
+    // prioridade de GPU: o jogo ocupa a placa toda e o FAS1 não pode ficar no fim da fila
+    dxgiDev->SetGPUThreadPriority(7);   // se o Windows negar, segue com a prioridade normal
+    using SetPrio = LONG(WINAPI*)(HANDLE, int);
+    if (auto f = (SetPrio)GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "D3DKMTSetProcessSchedulingPriorityClass"))
+        f(GetCurrentProcess(), 4);      // HIGH
     com_ptr<IDXGIFactory2> fac;
     winrt::check_hresult(ad->GetParent(__uuidof(IDXGIFactory2), fac.put_void()));
     DXGI_SWAP_CHAIN_DESC1 sd{};
@@ -255,6 +267,9 @@ static bool Render() {
 
     int mode = (int)SendMessageW(gMode, CB_GETCURSEL, 0, 0);
     int level = (int)SendMessageW(gSharp, CB_GETCURSEL, 0, 0);
+    // sem ampliação a rede não tem o que reconstruir: não gasta GPU (o contador avisa)
+    gAiSkipped = mode == 2 && std::min((float)outW / w, (float)outH / h) <= 1.05f;
+    if (gAiSkipped) mode = 0;
     float data[4] = {(float)w, (float)h, level * 0.4f, mode == 2 ? 2.f : mode == 0 ? 1.f : 0.f};
     ctx->UpdateSubresource(cb.get(), 0, nullptr, data, 0, 0);
 
@@ -354,7 +369,7 @@ static HWND Ctl(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     if (wcsstr(cmd, L"--selftest")) {   // usado pelo GitHub Actions
-        try { Compile("VS", "vs_5_0"); Compile("PS", "ps_5_0"); for (int i = 0; i < 5; i++) Ai::Compile(i); return 0; }
+        try { Compile("VS", "vs_5_0"); Compile("PS", "ps_5_0"); for (int i = 0; i < 3; i++) Ai::Compile(i); return 0; }
         catch (...) { return 1; }
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

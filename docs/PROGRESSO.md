@@ -11,3 +11,4 @@
 - [~] 10 Empacotamento
 - 0.2: cursor, Alt+Tab, fila de 1 quadro e contador na tela (aguarda teste)
 - 0.3: IA FSRCNN-small, tema escuro, ícone, VSync (aguarda teste)
+- 0.4: IA em 3 passes, prioridade de GPU, IA ignorada sem ampliação, contador com resoluções e VRAM (aguarda teste)
