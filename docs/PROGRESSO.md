@@ -2,13 +2,14 @@
 - [x] 1 Arquitetura: C++20, Windows Graphics Capture, Direct3D 11, HLSL
 - [~] 2 Captura (aguarda teste em Windows)
 - [~] 3 Upscaling espacial clássico (aguarda teste)
-- [ ] 4 IA: modelo leve com licença aberta via ONNX Runtime + DirectML; medir na RX 560
+- [~] 4 IA FSRCNN-small x2: inicialização sob demanda, estados e fallback de formato
 - [ ] 5 Temporal: fluxo óptico e rejeição de histórico
 - [~] 6 Interface: básica (falta tema escuro, logo, escolha de saída, indicadores)
-- [ ] 7 Otimização
+- [~] 7 Otimização: prioridade agressiva de GPU removida; medição com D3D11_ASYNC_GETDATA_DONOTFLUSH
 - [ ] 8 Testes comparativos (PSNR, SSIM, LPIPS)
-- [~] 9 Compilação no GitHub Actions (aguarda primeira execução)
+- [~] 9 Compilação no GitHub Actions (validação de pesos adicionada)
 - [~] 10 Empacotamento
 - 0.2: cursor, Alt+Tab, fila de 1 quadro e contador na tela (aguarda teste)
 - 0.3: IA FSRCNN-small, tema escuro, ícone, VSync (aguarda teste)
-- 0.4: IA em 3 passes, prioridade de GPU, IA ignorada sem ampliação, contador com resoluções e VRAM (aguarda teste)
+- 0.4: IA em 3 passes, contador com resoluções e VRAM (aguarda teste)
+- fase atual: estabilidade base, bounds dos compute shaders, bindings e fallback de erro

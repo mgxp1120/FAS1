@@ -13,7 +13,9 @@
 #include <magnification.h>
 #include <mmsystem.h>
 #include <algorithm>
+#include <array>
 #include <cwchar>
+#include <utility>
 #include <string>
 #include <uxtheme.h>
 #include "shaders.h"
@@ -54,6 +56,46 @@ static bool gAiSkipped = false;
 static HFONT gFont, gTitle;
 static HBRUSH gBg, gPanel;
 static double gLatency = 0;   // ms entre a composição do quadro e o envio à tela
+
+static std::wstring Widen(const char* s) {
+    if (!s) return {};
+    std::wstring out;
+    while (*s) out.push_back((wchar_t)(unsigned char)*s++);
+    return out;
+}
+
+static std::wstring HrMessage(HRESULT hr, const wchar_t* what) {
+    wchar_t code[16];
+    swprintf_s(code, L"%08X", (unsigned)hr);
+    std::wstring msg = what ? what : L"Erro";
+    msg += L" [HRESULT 0x";
+    msg += code;
+    msg += L"]";
+    wchar_t* sys = nullptr;
+    if (FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, hr, 0, (LPWSTR)&sys, 0, nullptr) && sys) {
+        msg += L" — ";
+        msg += sys;
+        LocalFree(sys);
+    }
+    return msg;
+}
+
+static void ThrowHr(HRESULT hr, const wchar_t* what) {
+    throw winrt::hresult_error(hr, winrt::hstring(HrMessage(hr, what)));
+}
+
+static bool ValidateDispatchCoverage() {
+    const std::array<std::pair<UINT, UINT>, 5> cases{{{1280, 720}, {1365, 768}, {1279, 719}, {1920, 1080}, {2560, 1440}}};
+    for (auto [w, h] : cases) {
+        if (!w || !h) return false;
+        const UINT gx = (w + 7) / 8;
+        const UINT gy = (h + 7) / 8;
+        if (gx == 0 || gy == 0) return false;
+        if (gx * 8 < w || gy * 8 < h) return false;
+    }
+    return true;
+}
 
 // Devolve o cursor do Windows ao normal.
 static void ReleaseCursor() {
@@ -106,14 +148,15 @@ static void Sync() {
 }
 
 static void DrawHud(int captureFps, int outFps) {
-    wchar_t text[300];
+    wchar_t text[320];
     DXGI_QUERY_VIDEO_MEMORY_INFO mem{};
     if (gAdapter) gAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem);
     int mode = (int)SendMessageW(gMode, CB_GETCURSEL, 0, 0);
     const wchar_t* names[] = {L"Quality", L"Performance", L"IA"};
-    swprintf_s(text, L"FAS1 %s | %ux%u > %ux%u | captura %d | saída %d FPS | proc %.1f ms | IA %.1f ms | VRAM FAS1 %llu MB",
+    const wchar_t* aiState = ai.StateName();
+    swprintf_s(text, L"FAS1 %s | %ux%u > %ux%u | captura %d | saída %d FPS | proc %.1f ms | IA %.1f ms | estado IA %s | VRAM FAS1 %llu MB",
         gAiSkipped ? L"IA desligada (sem ampliação)" : names[mode < 0 ? 0 : mode], srcW, srcH, outW, outH,
-        captureFps, outFps, gLatency, mode == 2 && !gAiSkipped ? ai.ms : 0.0, mem.CurrentUsage >> 20);
+        captureFps, outFps, gLatency, mode == 2 && !gAiSkipped ? ai.ms : 0.0, aiState, mem.CurrentUsage >> 20);
     HDC dc = GetDC(gHud);
     RECT r; GetClientRect(gHud, &r);
     FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
@@ -127,8 +170,10 @@ static com_ptr<ID3DBlob> Compile(const char* entry, const char* target) {
     com_ptr<ID3DBlob> code, err;
     HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, nullptr, nullptr, nullptr, entry,
         target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, code.put(), err.put());
-    if (FAILED(hr) && err) OutputDebugStringA((char*)err->GetBufferPointer());
-    winrt::check_hresult(hr);
+    if (FAILED(hr)) {
+        if (err) OutputDebugStringA((const char*)err->GetBufferPointer());
+        ThrowHr(hr, L"Falha ao compilar shader gráfico");
+    }
     return code;
 }
 
@@ -142,9 +187,9 @@ static void Stop() {
     if (session) session.Close();
     if (pool) pool.Close();
     session = nullptr; pool = nullptr; item = nullptr; rtDev = nullptr;
-    if (ctx) ctx->ClearState();
+    if (ctx) { ctx->ClearState(); ctx->Flush(); }
     srv = nullptr; src = nullptr; rtv = nullptr; swap = nullptr;
-    cb = nullptr; ai = Ai{}; gAdapter = nullptr; smp = nullptr; ps = nullptr; vs = nullptr; ctx = nullptr; dev = nullptr;
+    cb = nullptr; ai.Reset(); ai.Deactivate(); gAdapter = nullptr; smp = nullptr; ps = nullptr; vs = nullptr; ctx = nullptr; dev = nullptr;
     srcW = srcH = 0;
     if (gOverlay) DestroyWindow(gOverlay);
     gOverlay = nullptr;
@@ -185,11 +230,6 @@ static void Start() {
     dev.as<IDXGIDevice1>()->SetMaximumFrameLatency(1);   // sem fila de quadros
     com_ptr<IDXGIAdapter> ad; winrt::check_hresult(dxgiDev->GetAdapter(ad.put()));
     gAdapter = ad.try_as<IDXGIAdapter3>();
-    // prioridade de GPU: o jogo ocupa a placa toda e o FAS1 não pode ficar no fim da fila
-    dxgiDev->SetGPUThreadPriority(7);   // se o Windows negar, segue com a prioridade normal
-    using SetPrio = LONG(WINAPI*)(HANDLE, int);
-    if (auto f = (SetPrio)GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "D3DKMTSetProcessSchedulingPriorityClass"))
-        f(GetCurrentProcess(), 4);      // HIGH
     com_ptr<IDXGIFactory2> fac;
     winrt::check_hresult(ad->GetParent(__uuidof(IDXGIFactory2), fac.put_void()));
     DXGI_SWAP_CHAIN_DESC1 sd{};
@@ -204,7 +244,6 @@ static void Start() {
     auto v = Compile("VS", "vs_5_0"), p = Compile("PS", "ps_5_0");
     winrt::check_hresult(dev->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, vs.put()));
     winrt::check_hresult(dev->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, ps.put()));
-    ai.Init(dev.get());
     D3D11_SAMPLER_DESC s{};
     s.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     s.AddressU = s.AddressV = s.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -222,7 +261,7 @@ static void Start() {
     pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(
         rtDev, dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, poolSize);
     session = pool.CreateCaptureSession(item);
-    try { session.IsCursorCaptureEnabled(false); } catch (winrt::hresult_error const&) {}  // Windows 10 2004+
+    try { session.IsCursorCaptureEnabled(false); } catch (winrt::hresult_error const&) {}
     session.StartCapture();
     SetForegroundWindow(gTarget);
     gRunning = true;
@@ -232,9 +271,10 @@ static void Start() {
 static bool Render() {
     if (!IsWindow(gTarget)) { Stop(); return false; }
     cap::Direct3D11CaptureFrame frame{nullptr};
-    while (auto next = pool.TryGetNextFrame()) { frame = next; ++gCaptured; }   // só o mais recente: menos latência
+    while (auto next = pool.TryGetNextFrame()) { frame = next; ++gCaptured; }
     if (!frame || !gActive) return false;
     auto size = frame.ContentSize();
+    if (!size.Width || !size.Height) return false;
     if (size.Width != poolSize.Width || size.Height != poolSize.Height) {
         poolSize = size; frame = nullptr;
         pool.Recreate(rtDev, dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, poolSize);
@@ -245,13 +285,14 @@ static bool Render() {
     winrt::check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), t.put_void()));
     D3D11_TEXTURE2D_DESC d; t->GetDesc(&d);
 
-    // recorta barra de título e bordas
     RECT fr{}, cr{}; POINT o{};
-    DwmGetWindowAttribute(gTarget, DWMWA_EXTENDED_FRAME_BOUNDS, &fr, sizeof(fr));
-    GetClientRect(gTarget, &cr); ClientToScreen(gTarget, &o);
+    if (FAILED(DwmGetWindowAttribute(gTarget, DWMWA_EXTENDED_FRAME_BOUNDS, &fr, sizeof(fr)))) {
+        if (!GetWindowRect(gTarget, &fr)) return false;
+    }
+    if (!GetClientRect(gTarget, &cr) || !ClientToScreen(gTarget, &o)) return false;
     UINT x = (UINT)std::max<LONG>(0, o.x - fr.left), y = (UINT)std::max<LONG>(0, o.y - fr.top);
     if (x >= d.Width || y >= d.Height) return false;
-    UINT w = std::min<UINT>(cr.right, d.Width - x), h = std::min<UINT>(cr.bottom, d.Height - y);
+    UINT w = std::min<UINT>((UINT)cr.right, d.Width - x), h = std::min<UINT>((UINT)cr.bottom, d.Height - y);
     if (!w || !h) return false;
     if (w != srcW || h != srcH) {
         srv = nullptr; src = nullptr; srcW = w; srcH = h;
@@ -267,18 +308,25 @@ static bool Render() {
 
     int mode = (int)SendMessageW(gMode, CB_GETCURSEL, 0, 0);
     int level = (int)SendMessageW(gSharp, CB_GETCURSEL, 0, 0);
-    // sem ampliação a rede não tem o que reconstruir: não gasta GPU (o contador avisa)
     gAiSkipped = mode == 2 && std::min((float)outW / w, (float)outH / h) <= 1.05f;
     if (gAiSkipped) mode = 0;
     float data[4] = {(float)w, (float)h, level * 0.4f, mode == 2 ? 2.f : mode == 0 ? 1.f : 0.f};
     ctx->UpdateSubresource(cb.get(), 0, nullptr, data, 0, 0);
 
-    ID3D11ShaderResourceView* luma = mode == 2 ? ai.Run(dev.get(), ctx.get(), srv.get(), cb.get(), w, h) : nullptr;
+    ID3D11ShaderResourceView* luma = nullptr;
+    if (mode == 2) {
+        luma = ai.Run(dev.get(), ctx.get(), srv.get(), cb.get(), w, h);
+        if (!luma) {
+            mode = 0;
+            data[3] = 1.f;
+            ctx->UpdateSubresource(cb.get(), 0, nullptr, data, 0, 0);
+        }
+    }
     float black[4] = {0, 0, 0, 1};
     auto target = rtv.get();
     ctx->OMSetRenderTargets(1, &target, nullptr);
     ctx->ClearRenderTargetView(target, black);
-    float k = std::min((float)outW / w, (float)outH / h);      // mantém proporção
+    float k = std::min((float)outW / w, (float)outH / h);
     D3D11_VIEWPORT vp{(outW - w * k) / 2, (outH - h * k) / 2, w * k, h * k, 0, 1};
     gVp = vp;
     ctx->RSSetViewports(1, &vp);
@@ -369,8 +417,15 @@ static HWND Ctl(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     if (wcsstr(cmd, L"--selftest")) {   // usado pelo GitHub Actions
-        try { Compile("VS", "vs_5_0"); Compile("PS", "ps_5_0"); for (int i = 0; i < 3; i++) Ai::Compile(i); return 0; }
-        catch (...) { return 1; }
+        try {
+            if (!ValidateDispatchCoverage()) return 1;
+            Compile("VS", "vs_5_0"); Compile("PS", "ps_5_0");
+            for (int i = 0; i < 3; i++) Ai::Compile(i);
+            return 0;
+        } catch (winrt::hresult_error const& e) {
+            MessageBoxW(nullptr, e.message().c_str(), L"FAS1 selftest", MB_ICONERROR);
+            return 1;
+        } catch (...) { return 1; }
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::single_threaded);
