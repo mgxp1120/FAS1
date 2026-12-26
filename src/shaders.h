@@ -2,6 +2,7 @@
 // Base espacial do FAS1 (processamento clássico de imagem, NÃO é IA).
 static const char kShader[] = R"hlsl(
 Texture2D tex : register(t0);
+Texture2D<float> aiY : register(t1);
 SamplerState lin : register(s0);
 cbuffer C : register(b0) { float2 size; float sharp; float quality; };
 struct V { float4 p : SV_Position; float2 uv : UV; };
@@ -33,6 +34,7 @@ float3 Bicubic(float2 uv) {
 }
 float4 PS(V v) : SV_Target {
     float3 c = quality > 0.5 ? Bicubic(v.uv) : tex.SampleLevel(lin, v.uv, 0).rgb;
+    if (quality > 1.5) c = saturate(c + aiY.SampleLevel(lin, v.uv, 0) - dot(c, float3(.299,.587,.114)));
     float2 t = 1.0 / size;
     float3 n = tex.SampleLevel(lin, v.uv - float2(0, t.y), 0).rgb;
     float3 s = tex.SampleLevel(lin, v.uv + float2(0, t.y), 0).rgb;

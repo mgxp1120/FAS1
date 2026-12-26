@@ -10,3 +10,4 @@
 - [~] 9 Compilação no GitHub Actions (aguarda primeira execução)
 - [~] 10 Empacotamento
 - 0.2: cursor, Alt+Tab, fila de 1 quadro e contador na tela (aguarda teste)
+- 0.3: IA FSRCNN-small, tema escuro, ícone, VSync (aguarda teste)

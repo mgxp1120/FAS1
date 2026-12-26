@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <cwchar>
 #include <string>
+#include <uxtheme.h>
 #include "shaders.h"
+#include "ai.h"
 
 using winrt::com_ptr;
 namespace cap = winrt::Windows::Graphics::Capture;
@@ -44,6 +46,10 @@ static RECT gMon;
 static D3D11_VIEWPORT gVp;
 static bool gShowHud = true, gCursorHidden = false, gActive = false;
 static int gCaptured = 0;
+static HWND gVsync;
+static Ai ai;
+static HFONT gFont, gTitle;
+static HBRUSH gBg, gPanel;
 static double gLatency = 0;   // ms entre a composição do quadro e o envio à tela
 
 // Devolve o cursor do Windows ao normal.
@@ -98,9 +104,10 @@ static void Sync() {
 
 static void DrawHud(int captureFps, int outFps) {
     wchar_t text[200];
-    bool quality = SendMessageW(gMode, CB_GETCURSEL, 0, 0) == 0;
-    swprintf_s(text, L"FAS1 %s | captura %d FPS | saída %d FPS | latência %.1f ms",
-        quality ? L"Quality" : L"Performance", captureFps, outFps, gLatency);
+    int mode = (int)SendMessageW(gMode, CB_GETCURSEL, 0, 0);
+    const wchar_t* names[] = {L"Quality", L"Performance", L"IA"};
+    swprintf_s(text, L"FAS1 %s | captura %d | saída %d FPS | latência %.1f ms | IA %.1f ms",
+        names[mode < 0 ? 0 : mode], captureFps, outFps, gLatency, mode == 2 ? ai.ms : 0.0);
     HDC dc = GetDC(gHud);
     RECT r; GetClientRect(gHud, &r);
     FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
@@ -131,7 +138,7 @@ static void Stop() {
     session = nullptr; pool = nullptr; item = nullptr; rtDev = nullptr;
     if (ctx) ctx->ClearState();
     srv = nullptr; src = nullptr; rtv = nullptr; swap = nullptr;
-    cb = nullptr; smp = nullptr; ps = nullptr; vs = nullptr; ctx = nullptr; dev = nullptr;
+    cb = nullptr; ai = Ai{}; smp = nullptr; ps = nullptr; vs = nullptr; ctx = nullptr; dev = nullptr;
     srcW = srcH = 0;
     if (gOverlay) DestroyWindow(gOverlay);
     gOverlay = nullptr;
@@ -160,7 +167,7 @@ static void Start() {
     const DWORD ex = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     gCursor = CreateWindowExW(ex, L"FAS1Layer", L"", WS_POPUP, 0, 0, 32, 32, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     gHud = CreateWindowExW(ex, L"FAS1Layer", L"", WS_POPUP, gMon.left + 12, gMon.top + 12,
-        MulDiv(460, GetDpiForSystem(), 96), MulDiv(26, GetDpiForSystem(), 96), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        MulDiv(520, GetDpiForSystem(), 96), MulDiv(26, GetDpiForSystem(), 96), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     winrt::check_bool(gCursor && gHud);
     SetLayeredWindowAttributes(gCursor, RGB(1, 0, 1), 255, LWA_COLORKEY);
     SetLayeredWindowAttributes(gHud, 0, 210, LWA_ALPHA);
@@ -185,6 +192,7 @@ static void Start() {
     auto v = Compile("VS", "vs_5_0"), p = Compile("PS", "ps_5_0");
     winrt::check_hresult(dev->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, vs.put()));
     winrt::check_hresult(dev->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, ps.put()));
+    ai.Init(dev.get());
     D3D11_SAMPLER_DESC s{};
     s.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     s.AddressU = s.AddressV = s.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -245,11 +253,12 @@ static bool Render() {
     D3D11_BOX box{x, y, 0, x + w, y + h, 1};
     ctx->CopySubresourceRegion(src.get(), 0, 0, 0, 0, t.get(), 0, &box);
 
-    bool quality = SendMessageW(gMode, CB_GETCURSEL, 0, 0) == 0;
+    int mode = (int)SendMessageW(gMode, CB_GETCURSEL, 0, 0);
     int level = (int)SendMessageW(gSharp, CB_GETCURSEL, 0, 0);
-    float data[4] = {(float)w, (float)h, level * 0.4f, quality ? 1.f : 0.f};
+    float data[4] = {(float)w, (float)h, level * 0.4f, mode == 2 ? 2.f : mode == 0 ? 1.f : 0.f};
     ctx->UpdateSubresource(cb.get(), 0, nullptr, data, 0, 0);
 
+    ID3D11ShaderResourceView* luma = mode == 2 ? ai.Run(dev.get(), ctx.get(), srv.get(), cb.get(), w, h) : nullptr;
     float black[4] = {0, 0, 0, 1};
     auto target = rtv.get();
     ctx->OMSetRenderTargets(1, &target, nullptr);
@@ -262,11 +271,14 @@ static bool Render() {
     ctx->VSSetShader(vs.get(), nullptr, 0);
     ctx->PSSetShader(ps.get(), nullptr, 0);
     auto view = srv.get(); auto sam = smp.get(); auto buf = cb.get();
-    ctx->PSSetShaderResources(0, 1, &view);
+    ID3D11ShaderResourceView* views[] = {view, luma};
+    ctx->PSSetShaderResources(0, 2, views);
     ctx->PSSetSamplers(0, 1, &sam);
     ctx->PSSetConstantBuffers(0, 1, &buf);
     ctx->Draw(3, 0);
-    winrt::check_hresult(swap->Present(0, 0));
+    ID3D11ShaderResourceView* none[2]{};
+    ctx->PSSetShaderResources(0, 2, none);
+    winrt::check_hresult(swap->Present(SendMessageW(gVsync, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0, 0));
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now); QueryPerformanceFrequency(&freq);
     gLatency = (now.QuadPart * 1e7 / freq.QuadPart - (double)frame.SystemRelativeTime().count()) / 1e4;
@@ -301,6 +313,23 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(w) == 3) Refresh();
         return 0;
     }
+    if (m == WM_CTLCOLORSTATIC || m == WM_CTLCOLORLISTBOX || m == WM_CTLCOLOREDIT) {
+        SetTextColor((HDC)w, RGB(225, 230, 240));
+        bool list = m != WM_CTLCOLORSTATIC;
+        SetBkColor((HDC)w, list ? RGB(28, 33, 46) : RGB(15, 18, 26));
+        return (LRESULT)(list ? gPanel : gBg);
+    }
+    if (m == WM_DRAWITEM) {
+        auto d = (DRAWITEMSTRUCT*)l;
+        COLORREF color = d->CtlID == 1 ? RGB(0, 150, 115) : RGB(44, 51, 70);
+        if (d->itemState & ODS_SELECTED) color = RGB(0, 110, 90);
+        HBRUSH br = CreateSolidBrush(color);
+        FillRect(d->hDC, &d->rcItem, br); DeleteObject(br);
+        wchar_t t[64]; GetWindowTextW(d->hwndItem, t, 64);
+        SetBkMode(d->hDC, TRANSPARENT); SetTextColor(d->hDC, RGB(255, 255, 255));
+        DrawTextW(d->hDC, t, -1, &d->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return TRUE;
+    }
     if (m == WM_HOTKEY) {
         if (w == 2) { gShowHud = !gShowHud; if (gHud) ShowWindow(gHud, gShowHud && gActive ? SW_SHOWNOACTIVATE : SW_HIDE); }
         else Stop();
@@ -309,6 +338,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) {
         WritePrivateProfileStringW(L"fas1", L"mode", std::to_wstring(SendMessageW(gMode, CB_GETCURSEL, 0, 0)).c_str(), Ini().c_str());
         WritePrivateProfileStringW(L"fas1", L"sharp", std::to_wstring(SendMessageW(gSharp, CB_GETCURSEL, 0, 0)).c_str(), Ini().c_str());
+        WritePrivateProfileStringW(L"fas1", L"vsync", SendMessageW(gVsync, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0", Ini().c_str());
         Stop(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -317,13 +347,14 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 static HWND Ctl(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id = 0) {
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h,
         gMain, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+    SendMessageW(c, WM_SETFONT, (WPARAM)gFont, TRUE);
+    SetWindowTheme(c, wcscmp(cls, L"COMBOBOX") ? L"DarkMode_Explorer" : L"DarkMode_CFD", nullptr);
     return c;
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     if (wcsstr(cmd, L"--selftest")) {   // usado pelo GitHub Actions
-        try { Compile("VS", "vs_5_0"); Compile("PS", "ps_5_0"); return 0; }
+        try { Compile("VS", "vs_5_0"); Compile("PS", "ps_5_0"); for (int i = 0; i < 5; i++) Ai::Compile(i); return 0; }
         catch (...) { return 1; }
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -331,7 +362,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     WNDCLASSW wc{};
     wc.lpfnWndProc = Proc; wc.hInstance = inst; wc.lpszClassName = L"FAS1";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    gBg = CreateSolidBrush(RGB(15, 18, 26)); gPanel = CreateSolidBrush(RGB(28, 33, 46));
+    wc.hbrBackground = gBg;
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
     wc.lpszClassName = L"FAS1Overlay";
     wc.hbrBackground = nullptr;
@@ -343,19 +376,29 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     UINT dpi = GetDpiForSystem();
     auto S = [dpi](int v) { return MulDiv(v, dpi, 96); };
     gMain = CreateWindowExW(0, L"FAS1", L"FAS1", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, S(440), S(380), nullptr, nullptr, inst, nullptr);
-    Ctl(L"STATIC", L"Escolha o jogo ou janela (Ctrl+Alt+S para parar)", 0, S(12), S(10), S(400), S(20));
-    gList = Ctl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, S(12), S(34), S(400), S(190));
-    gMode = Ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, S(12), S(234), S(195), S(120));
-    gSharp = Ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, S(217), S(234), S(195), S(120));
-    for (auto s : {L"Quality", L"Performance"}) SendMessageW(gMode, CB_ADDSTRING, 0, (LPARAM)s);
-    for (auto s : {L"Sem nitidez", L"Nitidez suave", L"Nitidez média", L"Nitidez forte"})
-        SendMessageW(gSharp, CB_ADDSTRING, 0, (LPARAM)s);
+        CW_USEDEFAULT, CW_USEDEFAULT, S(440), S(486), nullptr, nullptr, inst, nullptr);
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(gMain, 20, &dark, sizeof(dark));
+    auto Font = [&](int px, int weight) { return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); };
+    gFont = Font(14, FW_NORMAL); gTitle = Font(30, FW_BOLD);
+    SendMessageW(Ctl(L"STATIC", L"FAS1", 0, S(16), S(10), S(200), S(42)), WM_SETFONT, (WPARAM)gTitle, TRUE);
+    Ctl(L"STATIC", L"Jogo ou janela", 0, S(16), S(60), S(400), S(20));
+    gList = Ctl(L"LISTBOX", L"", WS_VSCROLL | LBS_NOTIFY, S(16), S(82), S(392), S(180));
+    Ctl(L"STATIC", L"Modo", 0, S(16), S(272), S(190), S(20));
+    Ctl(L"STATIC", L"Nitidez", 0, S(218), S(272), S(190), S(20));
+    gMode = Ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, S(16), S(294), S(190), S(140));
+    gSharp = Ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, S(218), S(294), S(190), S(140));
+    for (auto s : {L"Quality", L"Performance", L"IA (FSRCNN 2x)"}) SendMessageW(gMode, CB_ADDSTRING, 0, (LPARAM)s);
+    for (auto s : {L"Sem nitidez", L"Suave", L"Média", L"Forte"}) SendMessageW(gSharp, CB_ADDSTRING, 0, (LPARAM)s);
+    gVsync = Ctl(L"BUTTON", L"Fluidez (VSync)", BS_AUTOCHECKBOX, S(16), S(332), S(200), S(24));
+    SetWindowTheme(gVsync, L"", L"");
+    SendMessageW(gVsync, BM_SETCHECK, GetPrivateProfileIntW(L"fas1", L"vsync", 1, Ini().c_str()), 0);
     SendMessageW(gMode, CB_SETCURSEL, GetPrivateProfileIntW(L"fas1", L"mode", 0, Ini().c_str()), 0);
     SendMessageW(gSharp, CB_SETCURSEL, GetPrivateProfileIntW(L"fas1", L"sharp", 2, Ini().c_str()), 0);
-    Ctl(L"BUTTON", L"Iniciar", 0, S(12), S(280), S(128), S(36), 1);
-    Ctl(L"BUTTON", L"Parar", 0, S(148), S(280), S(128), S(36), 2);
-    Ctl(L"BUTTON", L"Atualizar lista", 0, S(284), S(280), S(128), S(36), 3);
+    Ctl(L"BUTTON", L"Iniciar", BS_OWNERDRAW, S(16), S(368), S(196), S(40), 1);
+    Ctl(L"BUTTON", L"Parar", BS_OWNERDRAW, S(220), S(368), S(90), S(40), 2);
+    Ctl(L"BUTTON", L"Atualizar", BS_OWNERDRAW, S(318), S(368), S(90), S(40), 3);
+    Ctl(L"STATIC", L"Ctrl+Alt+S para parar  •  Ctrl+Alt+F mostra o contador", 0, S(16), S(418), S(392), S(20));
     Refresh();
     RegisterHotKey(gMain, 1, MOD_CONTROL | MOD_ALT, 'S');
     RegisterHotKey(gMain, 2, MOD_CONTROL | MOD_ALT, 'F');

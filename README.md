@@ -1,8 +1,8 @@
-# FAS1 0.2 — Full AI Scaling 1
+# FAS1 0.3 — Full AI Scaling 1
 
 Upscaling externo em tempo real para Windows 10 (1903 ou mais novo), x64, GPU com DirectX 11.
 
-**Esta versão ainda não usa IA.** É a base: captura, reconstrução espacial clássica e exibição.
+O modo **IA** usa FSRCNN-small x2 (Apache 2.0, Saafke/FSRCNN_Tensorflow) na luminância, em compute shaders.
 
 ## Uso
 1. Abra o jogo em **janela** ou **janela sem bordas**, na resolução menor (ex.: 1280x720).
