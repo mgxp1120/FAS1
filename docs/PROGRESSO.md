@@ -1,0 +1,11 @@
+# Progresso
+- [x] 1 Arquitetura: C++17, Windows Graphics Capture, Direct3D 11, HLSL
+- [~] 2 Captura (aguarda teste em Windows)
+- [~] 3 Upscaling espacial clássico (aguarda teste)
+- [ ] 4 IA: modelo leve com licença aberta via ONNX Runtime + DirectML; medir na RX 560
+- [ ] 5 Temporal: fluxo óptico e rejeição de histórico
+- [~] 6 Interface: básica (falta tema escuro, logo, escolha de saída, indicadores)
+- [ ] 7 Otimização
+- [ ] 8 Testes comparativos (PSNR, SSIM, LPIPS)
+- [~] 9 Compilação no GitHub Actions (aguarda primeira execução)
+- [~] 10 Empacotamento
